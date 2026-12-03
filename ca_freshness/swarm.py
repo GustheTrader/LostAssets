@@ -1,21 +1,18 @@
-"""Fan-out over the change log using the OpenAI-compatible xAI API.
+"""Fan-out over the change log. The caller supplies the chat client.
 
 The swarm only summarizes changes and reviews heir-case flags. It has no
-claim, mail, or outreach client.
+claim, mail, or outreach client. The persistent job uses the OpenAI-compatible
+client in ca_freshness.llm, which defaults to Ollama Cloud.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
-from ca_freshness.safety import FreshnessError, redact
+from ca_freshness.safety import FreshnessError
 
 SYSTEM_PROMPT = (
     "You summarize California State Controller unclaimed-property inventory changes "
@@ -64,58 +61,6 @@ class SwarmOutcome:
     errors: list[str] = field(default_factory=list)
     batches: int = 0
     model: str = ""
-
-
-class XAIClient:
-    """Small OpenAI-compatible chat client for https://api.x.ai/v1."""
-
-    def __init__(
-        self,
-        *,
-        api_key: str | None = None,
-        base_url: str | None = None,
-        timeout: int = 120,
-        opener: Callable = urlopen,
-    ) -> None:
-        self.api_key = api_key
-        self.base_url = (base_url or os.environ.get("XAI_BASE_URL") or "https://api.x.ai/v1").rstrip("/")
-        self.timeout = timeout
-        self.opener = opener
-
-    def chat(self, messages: list[dict], *, model: str) -> str:
-        key = self.api_key if self.api_key is not None else os.environ.get("XAI_API_KEY")
-        if not key:
-            raise SwarmError("XAI_API_KEY is not set")
-        payload = {
-            "model": model,
-            "temperature": 0,
-            "max_tokens": 2000,
-            "response_format": {"type": "json_object"},
-            "messages": messages,
-        }
-        request = Request(
-            self.base_url + "/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer " + key},
-            method="POST",
-        )
-        try:
-            with self.opener(request, timeout=self.timeout) as response:
-                body = json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            detail = redact(exc.read().decode("utf-8", "replace")[:400], key)
-            raise SwarmError(f"xAI request failed status={exc.code} body={detail}") from None
-        except SwarmError:
-            raise
-        except Exception:
-            raise SwarmError("xAI request failed") from None
-        try:
-            content = body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            raise SwarmError("xAI response did not include a message") from None
-        if not isinstance(content, str):
-            raise SwarmError("xAI response content was not text")
-        return content
 
 
 def load_swarm_items(db, run_id: str, *, notable_balance: float, limit: int) -> list[dict]:

@@ -15,7 +15,7 @@ The inventory database is separate from the app's `data.sqlite`. The default pat
 - `/home/lostassets/LostAssets`
 - `/home/quanta/QuantaCore`
 
-Heir review uses the existing reclaim and probate tables (`reclaim_iq_cases`, `probate_underwriting_cases`, `probate_score_history`) when those rows are in the target database, plus `data/lite-heir-records.json`. Matches are flags for a person to review. The Grok step only writes a summary.
+Heir review uses the existing reclaim and probate tables (`reclaim_iq_cases`, `probate_underwriting_cases`, `probate_score_history`) when those rows are in the target database, plus `data/lite-heir-records.json`. Matches are flags for a person to review. The swarm step only writes a summary.
 
 ### Run the job
 
@@ -23,12 +23,15 @@ From this repository:
 
 ```bash
 export DATABASE_PATH="$PWD/data/ca-freshness/inventory.sqlite"
-export XAI_API_KEY="the key from your secret store"
-export XAI_MODEL="grok-4-fast"   # optional
+export OLLAMA_API_KEY="the key from your secret store"
+# optional: export OLLAMA_BASE_URL="https://ollama.com/v1"
+# optional: export OLLAMA_MODEL="deepseek-v4.1-flash"
 python3 -m ca_freshness.job --require-swarm
 ```
 
-`XAI_API_KEY` is sent only as a bearer token to `https://api.x.ai/v1/chat/completions`. The process does not print it. Omit `--require-swarm` to refresh the inventory when the key is not set; the report then keeps the deterministic counts and heir flags and records the swarm as skipped.
+The swarm defaults to Ollama Cloud at `https://ollama.com/v1` with model `deepseek-v4.1-flash`. `OLLAMA_API_KEY` is sent only as a bearer token to `{base}/chat/completions`. The process does not print it. `deepseek-v4.1-flash:1017` and `deepseek-v4-pro:0813` are used only when `OLLAMA_MODEL` names one of them. Omit `--require-swarm` to refresh the inventory when the key is not set; the report then keeps the deterministic counts and heir flags and records the swarm as skipped.
+
+A different OpenAI-compatible provider is used only when `CA_FRESHNESS_LLM_PROVIDER`, `CA_FRESHNESS_LLM_BASE_URL`, `CA_FRESHNESS_LLM_API_KEY_ENV`, and `CA_FRESHNESS_LLM_MODEL` are all set. Paid providers also need `CA_FRESHNESS_LLM_ALLOW_PAID=1`. The job does not fall back to another host or model.
 
 Useful flags:
 
@@ -48,7 +51,7 @@ Downloads resume from `*.partial` files. A completed file is kept when its size 
 
 ### Tests
 
-Tests use the CSV fixtures in `tests/fixtures/` and a mocked xAI client. They do not download the official All Records file.
+Tests use the CSV fixtures in `tests/fixtures/` and a mocked OpenAI-compatible client. They do not download the official All Records file and they do not call Ollama Cloud.
 
 ```bash
 python3 -m unittest discover -s tests -t . -p 'test_*.py' -v
@@ -75,7 +78,8 @@ Zo is a scheduled command on the existing host, not a new service. Do not regist
 | Working directory | this checkout |
 | Command | `python3 -m ca_freshness.job --require-swarm` |
 | `DATABASE_PATH` | a new sqlite file outside the live trees above |
-| `XAI_API_KEY` | injected from the Zo secret store |
+| `OLLAMA_API_KEY` | injected from the Zo secret store. The command reads it and does not print it. |
+| `OLLAMA_MODEL` | optional. Default `deepseek-v4.1-flash`. |
 
 Details and the same cron text are in `docs/ca-freshness-schedule.md`.
 

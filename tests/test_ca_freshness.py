@@ -19,6 +19,11 @@ from ca_freshness.discover import parse_catalog
 from ca_freshness.download import DownloadError, download_official_file, download_verified, sha256_file
 from ca_freshness.inventory import connect
 from ca_freshness.job import InputFile, JobConfig, infer_role, main, run_job
+from ca_freshness.llm import (
+    LLMError,
+    OpenAICompatibleClient,
+    resolve_llm_config,
+)
 from ca_freshness.safety import (
     OFFICIAL_CATALOG_URL,
     PolicyError,
@@ -27,10 +32,35 @@ from ca_freshness.safety import (
     assert_catalog_page_url,
     assert_safe_output_path,
 )
-from ca_freshness.swarm import XAIClient, run_swarm
+from ca_freshness.swarm import run_swarm
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+LLM_ENV_KEYS = (
+    "OLLAMA_API_KEY",
+    "OLLAMA_BASE_URL",
+    "OLLAMA_MODEL",
+    "CA_FRESHNESS_LLM_PROVIDER",
+    "CA_FRESHNESS_LLM_BASE_URL",
+    "CA_FRESHNESS_LLM_API_KEY_ENV",
+    "CA_FRESHNESS_LLM_MODEL",
+    "CA_FRESHNESS_LLM_ALLOW_PAID",
+    "XAI_API_KEY",
+    "XAI_MODEL",
+    "XAI_BASE_URL",
+)
+
+
+class _IsolatedLlmEnv:
+    def setUp(self) -> None:
+        self._saved_llm_env = {key: os.environ.pop(key, None) for key in LLM_ENV_KEYS}
+
+    def tearDown(self) -> None:
+        for key in LLM_ENV_KEYS:
+            os.environ.pop(key, None)
+            saved = self._saved_llm_env.get(key)
+            if saved is not None:
+                os.environ[key] = saved
 
 
 class CatalogTests(unittest.TestCase):
@@ -169,15 +199,7 @@ class DownloadTests(unittest.TestCase):
             self.assertFalse(dest.exists())
 
 
-class PipelineTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._saved_key = os.environ.pop("XAI_API_KEY", None)
-
-    def tearDown(self) -> None:
-        if self._saved_key is not None:
-            os.environ["XAI_API_KEY"] = self._saved_key
-        else:
-            os.environ.pop("XAI_API_KEY", None)
+class PipelineTests(_IsolatedLlmEnv, unittest.TestCase):
 
     def _config(self, tmp: Path, inputs: list[InputFile], **kwargs) -> JobConfig:
         database = tmp / "inventory.sqlite"
@@ -264,7 +286,7 @@ class PipelineTests(unittest.TestCase):
             self.assertGreaterEqual(len(mock.calls), 2)
             blob = json.dumps(mock.calls)
             self.assertNotIn("SECRETSTREET", blob)
-            self.assertEqual(mock.calls[0]["model"], "grok-4-fast")
+            self.assertEqual(mock.calls[0]["model"], "deepseek-v4.1-flash")
 
             db = connect(tmp / "inventory.sqlite")
             removed = db.execute("SELECT listing_status FROM ca_properties WHERE property_id = '1002'").fetchone()
@@ -280,6 +302,8 @@ class PipelineTests(unittest.TestCase):
             db.close()
 
             report = json.loads(second.report_json.read_text(encoding="utf-8"))
+            self.assertEqual(report["swarm"]["provider"], "ollama")
+            self.assertEqual(report["swarm"]["model"], "deepseek-v4.1-flash")
             self.assertFalse(report["safety"]["files_claims"])
             self.assertFalse(report["safety"]["contacts_owners"])
             self.assertFalse(report["safety"]["sends_outreach"])
@@ -420,7 +444,65 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(Path("/var/lib/lostassets/inventory.sqlite").exists())
 
 
-class SwarmClientTests(unittest.TestCase):
+class SwarmClientTests(_IsolatedLlmEnv, unittest.TestCase):
+    def test_default_provider_is_ollama_cloud(self) -> None:
+        os.environ["XAI_API_KEY"] = "fake-xai-key-value"
+        os.environ["XAI_MODEL"] = "grok-4-fast"
+        os.environ["XAI_BASE_URL"] = "https://api.x.ai/v1"
+        config = resolve_llm_config()
+        self.assertEqual(config.provider, "ollama")
+        self.assertEqual(config.base_url, "https://ollama.com/v1")
+        self.assertEqual(config.model, "deepseek-v4.1-flash")
+        self.assertEqual(config.api_key_env, "OLLAMA_API_KEY")
+        self.assertFalse(config.allow_paid)
+
+    def test_explicit_ollama_model_stays_on_ollama(self) -> None:
+        os.environ["OLLAMA_MODEL"] = "deepseek-v4-pro:0813"
+        config = resolve_llm_config()
+        self.assertEqual(config.provider, "ollama")
+        self.assertEqual(config.base_url, "https://ollama.com/v1")
+        self.assertEqual(config.model, "deepseek-v4-pro:0813")
+        os.environ["OLLAMA_MODEL"] = "deepseek-v4.1-flash:1017"
+        self.assertEqual(resolve_llm_config().model, "deepseek-v4.1-flash:1017")
+
+    def test_paid_provider_is_refused_without_explicit_settings(self) -> None:
+        os.environ["CA_FRESHNESS_LLM_PROVIDER"] = "xai"
+        os.environ["CA_FRESHNESS_LLM_BASE_URL"] = "https://api.x.ai/v1"
+        os.environ["CA_FRESHNESS_LLM_API_KEY_ENV"] = "XAI_API_KEY"
+        os.environ["CA_FRESHNESS_LLM_MODEL"] = "grok-4-fast"
+        os.environ["XAI_API_KEY"] = "fake-xai-key-value"
+        with self.assertRaises(LLMError) as caught:
+            resolve_llm_config()
+        self.assertIn("No fallback is applied.", str(caught.exception))
+        self.assertNotIn("fake-xai-key-value", str(caught.exception))
+        os.environ["CA_FRESHNESS_LLM_ALLOW_PAID"] = "1"
+        config = resolve_llm_config()
+        self.assertEqual(config.provider, "xai")
+        self.assertEqual(config.base_url, "https://api.x.ai/v1")
+        self.assertEqual(config.api_key_env, "XAI_API_KEY")
+        self.assertTrue(config.allow_paid)
+
+    def test_explicit_provider_is_used_only_when_fully_configured(self) -> None:
+        os.environ["CA_FRESHNESS_LLM_PROVIDER"] = "local"
+        os.environ["CA_FRESHNESS_LLM_BASE_URL"] = "https://llm.example.test/v1"
+        with self.assertRaises(LLMError) as incomplete:
+            resolve_llm_config()
+        self.assertIn("No fallback is applied.", str(incomplete.exception))
+        os.environ["CA_FRESHNESS_LLM_API_KEY_ENV"] = "LOCAL_LLM_KEY"
+        os.environ["CA_FRESHNESS_LLM_MODEL"] = "some-model"
+        config = resolve_llm_config()
+        self.assertEqual(config.provider, "local")
+        self.assertEqual(config.base_url, "https://llm.example.test/v1")
+        self.assertEqual(config.api_key_env, "LOCAL_LLM_KEY")
+        self.assertEqual(config.model, "some-model")
+        self.assertFalse(config.allow_paid)
+
+    def test_ollama_base_url_cannot_point_at_a_paid_host(self) -> None:
+        os.environ["OLLAMA_BASE_URL"] = "https://api.openai.com/v1"
+        with self.assertRaises(LLMError) as caught:
+            resolve_llm_config()
+        self.assertIn("No fallback is applied.", str(caught.exception))
+
     def test_openai_compatible_request_and_redaction(self) -> None:
         captured = {}
 
@@ -440,24 +522,35 @@ class SwarmClientTests(unittest.TestCase):
             captured["has_auth"] = request.get_header("Authorization", "").startswith("Bearer ")
             return Response()
 
-        client = XAIClient(api_key="unit-test-secret-value", opener=opener)
-        text = client.chat([{"role": "user", "content": "hi"}], model="grok-4-fast")
+        client = OpenAICompatibleClient(api_key="unit-test-secret-value", opener=opener)
+        text = client.chat([{"role": "user", "content": "hi"}], model="deepseek-v4.1-flash")
         self.assertIn("ok", text)
-        self.assertEqual(captured["url"], "https://api.x.ai/v1/chat/completions")
-        self.assertEqual(captured["body"]["model"], "grok-4-fast")
+        self.assertEqual(captured["url"], "https://ollama.com/v1/chat/completions")
+        self.assertEqual(captured["body"]["model"], "deepseek-v4.1-flash")
         self.assertTrue(captured["has_auth"])
         self.assertNotIn("unit-test-secret-value", text)
 
         def bad(request, timeout):
             raise HTTPError(request.full_url, 401, "denied", None, io.BytesIO(b"key unit-test-secret-value"))
 
-        with self.assertRaises(Exception) as caught:
-            XAIClient(api_key="unit-test-secret-value", opener=bad).chat(
+        with self.assertRaises(LLMError) as caught:
+            OpenAICompatibleClient(api_key="unit-test-secret-value", opener=bad).chat(
                 [{"role": "user", "content": "hi"}],
-                model="grok-4-fast",
+                model="deepseek-v4.1-flash",
             )
         self.assertNotIn("unit-test-secret-value", str(caught.exception))
         self.assertIn("[redacted]", str(caught.exception))
+        self.assertIn("status=401", str(caught.exception))
+
+        def unused(request, timeout):
+            raise AssertionError("paid host must not be called")
+
+        with self.assertRaises(LLMError):
+            OpenAICompatibleClient(
+                api_key="unit-test-secret-value",
+                base_url="https://api.x.ai/v1",
+                opener=unused,
+            )
 
     def test_batches_fan_out(self) -> None:
         class Mock:
@@ -484,7 +577,7 @@ class SwarmClientTests(unittest.TestCase):
 
         items = [{"property_id": str(i), "change_types": ["new"], "new_balance": i, "previous_balance": 0} for i in range(5)]
         mock = Mock()
-        outcome = run_swarm(items, mock, model="grok-4-fast", batch_size=2, workers=3)
+        outcome = run_swarm(items, mock, model="deepseek-v4.1-flash", batch_size=2, workers=3)
         self.assertEqual(outcome.batches, 3)
         self.assertEqual(mock.n, 3)
         self.assertEqual(outcome.status, "completed")
@@ -495,6 +588,9 @@ class SwarmClientTests(unittest.TestCase):
         self.assertNotIn("SearchIndex", text)
         self.assertNotIn("smtp", text.lower())
         self.assertNotIn("claimit.ca.gov/app", text)
+        self.assertNotIn("XAI_API_KEY", text)
+        self.assertNotIn("api.x.ai", text)
+        self.assertNotIn("grok-4", text)
 
 
 if __name__ == "__main__":

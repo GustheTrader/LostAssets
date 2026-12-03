@@ -1,7 +1,7 @@
 """Weekly CA unclaimed-property freshness job.
 
 Discover files from the official SCO bulk-download page, download them with
-resume, upsert by property_id, and write a Grok review report. This module
+resume, upsert by property_id, and write a review report. This module
 does not install cron, register a Zo service, or open a port.
 """
 
@@ -24,6 +24,7 @@ from ca_freshness.inventory import (
     upsert_files,
     write_change_jsonl,
 )
+from ca_freshness.llm import LLMError, OpenAICompatibleClient, ensure_runtime_model, resolve_llm_config
 from ca_freshness.report import build_report, write_report_files
 from ca_freshness.safety import (
     OFFICIAL_CATALOG_URL,
@@ -37,7 +38,7 @@ from ca_freshness.safety import (
     safe_download_name,
     workspace_root,
 )
-from ca_freshness.swarm import SwarmError, XAIClient, load_swarm_items, merge_heir_reviews, run_swarm
+from ca_freshness.swarm import SwarmError, load_swarm_items, merge_heir_reviews, run_swarm
 
 
 @dataclass
@@ -301,7 +302,9 @@ def run_job(config: JobConfig) -> JobResult:
         counts = count_changes(db, run_id)
         change_log = run_dir / "changes.jsonl"
         write_change_jsonl(db, run_id, change_log)
-        swarm_status, swarm_model, batches, summaries, errors, reviews, notable = _run_swarm(config, db, run_id)
+        swarm_status, swarm_model, batches, summaries, errors, reviews, notable, swarm_provider = _run_swarm(
+            config, db, run_id
+        )
         heir_count = db.execute(
             "SELECT COUNT(*) AS n FROM ca_heir_review_flags WHERE run_id = ?",
             (run_id,),
@@ -331,6 +334,7 @@ def run_job(config: JobConfig) -> JobResult:
             notable=notable[:50],
             swarm_status=swarm_status,
             swarm_model=swarm_model,
+            swarm_provider=swarm_provider,
             swarm_batches=batches,
             swarm_summaries=summaries,
             swarm_errors=errors,
@@ -359,15 +363,26 @@ def run_job(config: JobConfig) -> JobResult:
 
 
 def _run_swarm(config: JobConfig, db, run_id: str):
-    model = config.swarm_model or os.environ.get("XAI_MODEL") or "grok-4-fast"
+    try:
+        llm = resolve_llm_config()
+        model = (config.swarm_model or llm.model).strip()
+        ensure_runtime_model(llm, model)
+    except LLMError as exc:
+        return ("failed", "", 0, [], [str(exc)], [], [], "")
+    provider = llm.provider
     client = config.swarm_client
     if client is None:
-        key = os.environ.get("XAI_API_KEY")
+        key = os.environ.get(llm.api_key_env)
         if not key:
             if config.require_swarm:
-                return ("skipped_missing_key", model, 0, [], ["XAI_API_KEY is not set"], [], [])
-            return ("skipped_missing_key", model, 0, [], [], [], [])
-        client = XAIClient(api_key=key)
+                return ("skipped_missing_key", model, 0, [], [f"{llm.api_key_env} is not set"], [], [], provider)
+            return ("skipped_missing_key", model, 0, [], [], [], [], provider)
+        client = OpenAICompatibleClient(
+            api_key=key,
+            base_url=llm.base_url,
+            api_key_env=llm.api_key_env,
+            allow_paid=llm.allow_paid,
+        )
     items = load_swarm_items(db, run_id, notable_balance=config.notable_balance, limit=config.swarm_limit)
     outcome = run_swarm(items, client, model=model, batch_size=config.batch_size, workers=config.workers)
     return (
@@ -378,6 +393,7 @@ def _run_swarm(config: JobConfig, db, run_id: str):
         outcome.errors,
         outcome.heir_reviews,
         outcome.notable,
+        provider,
     )
 
 
