@@ -13,3 +13,7 @@ cloak-profile/
 .hermes/
 work/
 release/
+
+# Freshness inventory, downloads, and reports. Never commit a live database.
+data/ca-freshness/
+out/
