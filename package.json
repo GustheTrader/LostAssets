@@ -15,7 +15,9 @@
     "desktop:dev": "electron .",
     "desktop:build": "npm run build && electron-builder --win nsis",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "freshness": "python3 -m ca_freshness.job",
+    "test:freshness": "python3 -m unittest discover -s tests -t . -p 'test_*.py' -v"
   },
   "dependencies": {
     "@base-ui/react": "^1.4.1",
